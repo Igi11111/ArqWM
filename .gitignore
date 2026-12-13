@@ -1,0 +1,30 @@
+# Arch Linux build artifacts
+/pkg/
+/src/
+/*.pkg.tar.zst
+/*.pkg.tar.xz
+/*.pkg.tar.gz
+/*.pkg.tar
+
+# Build files
+*.o
+*.a
+*.so
+*.so.*
+*.d
+*.out
+
+# Debug
+*-debug-*.pkg.tar.zst
+core
+core.*
+
+# IDE
+.vscode/
+.idea/
+
+# Temporary
+*.tmp
+*.log
+*~
+.DS_Store

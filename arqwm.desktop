@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=ArqWM
+Comment=ArqWM Wayland Session
+Exec=arqwm
+Type=Application
+DesktopNames=ArqWM
