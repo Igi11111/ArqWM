@@ -1,7 +1,7 @@
 
 # Maintainer: Igi
 pkgname=arqwm
-pkgver=0.1
+pkgver=0.2
 pkgrel=1
 pkgdesc="Wayland compositor based on wlroots 0.20"
 arch=('x86_64' 'aarch64')
