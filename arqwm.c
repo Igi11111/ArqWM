@@ -1,6 +1,7 @@
 /*
  * arqwm - a small stacking Wayland compositor in the style of Windows/Plasma, wlroots 0.20.
- * Titlebars, floating windows, status pills, volume OSD, and app launcher. Based on tinywl (CC0).
+ * Titlebars, floating windows, status pills, volume OSD, snap tiles, animations, and app launcher.
+ * Based on tinywl (CC0).
  */
 #define _GNU_SOURCE	/* strcasestr */
 #include <cairo.h>
@@ -45,6 +46,10 @@
 
 #define MAX_APPS  512
 #define TERMINAL  "foot"	/* overridden by $TERMINAL */
+#define SNAP_EDGE 24
+#define SNAP_CORNER 64
+#define ANIM_DURATION_MS 180
+#define ANIM_TICK_MS 16
 
 /* --- configuration from ~/.config/arqwm/config --- */
 
@@ -121,7 +126,9 @@ static const struct { const char *key; const char *desc; } help_bindings[] = {
 	{ "Super + D",            "Toggle application launcher" },
 	{ "Super + T",            "Launch terminal" },
 	{ "Super + H",            "Toggle this shortcuts help" },
+	{ "Print / Super + S",    "Save PNG screenshot to ~/Pictures" },
 	{ "Audio Up/Down/Mute",   "Adjust volume and show OSD" },
+	{ "Drag Corner / Top",    "Snap to 1/4 tile or fullscreen" },
 	{ "Alt/Super + Tab",      "Switch windows (Shift = reverse)" },
 	{ "Alt/Super + Up",       "Maximize focused window" },
 	{ "Alt/Super + Down",     "Restore or minimize focused window" },
@@ -393,6 +400,14 @@ static void load_config(void) {
 
 enum grab { GRAB_NONE, GRAB_MOVE, GRAB_RESIZE };
 enum hover_btn { BTN_NONE = -1, BTN_MIN = 0, BTN_MAX = 1, BTN_CLOSE = 2 };
+enum snap_zone {
+	SNAP_NONE = 0,
+	SNAP_TOP_LEFT,
+	SNAP_TOP_RIGHT,
+	SNAP_BOTTOM_LEFT,
+	SNAP_BOTTOM_RIGHT,
+	SNAP_FULLSCREEN,
+};
 
 struct app {
 	char id[256], name[128], exec[512];
@@ -426,6 +441,7 @@ struct server {
 	struct wlr_scene_buffer *wallpaper;
 	cairo_surface_t *wallpaper_img;
 	struct wlr_scene_tree *windows;
+	struct wlr_scene_buffer *snap_preview;
 	struct wlr_scene_buffer *pill, *stats_pill, *switcher, *help, *vol_pill;
 	int switch_sel;
 	struct launcher launcher;
@@ -433,9 +449,16 @@ struct server {
 	bool super_left, super_right;	/* physical Super key state (evdev) */
 	struct wl_event_source *clock;
 
-	/* volume OSD state */
+	/* snap & animation state */
+	enum snap_zone snap_zone;
+	struct wlr_box snap_box;
+	struct wl_event_source *anim_timer;
+
+	/* volume & screenshot OSD state */
 	int volume_pct;
 	bool volume_muted;
+	char osd_label[32];
+	bool osd_custom;
 	struct wl_event_source *vol_timer;
 
 	/* config auto-reload via inotify */
@@ -475,7 +498,14 @@ struct toplevel {
 	struct wlr_scene_buffer *frame;	/* rounded frame with titlebar */
 	int x, y, cw, ch;		/* frame origin and content size */
 	struct wlr_box saved;		/* saved frame origin + content size */
-	bool ssd, maximized, fullscreen, minimized;
+	bool ssd, maximized, fullscreen, minimized, snapped;
+
+	/* smooth animation state */
+	bool anim_active;
+	int anim_elapsed;
+	int anim_sx, anim_sy, anim_sw, anim_sh;
+	int anim_tx, anim_ty, anim_tw, anim_th;
+
 	struct wl_listener map, unmap, commit, destroy, set_title;
 	struct wl_listener request_move, request_resize, request_maximize;
 	struct wl_listener request_minimize, request_fullscreen;
@@ -502,6 +532,8 @@ struct decoration {
 	struct wlr_xdg_toplevel_decoration_v1 *wlr;
 	struct wl_listener request_mode, commit, destroy;
 };
+
+static void clock_draw(struct server *s);
 
 static void hook(struct wl_signal *signal, struct wl_listener *l, wl_notify_func_t fn) {
 	l->notify = fn;
@@ -943,7 +975,191 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																										canvas_show(t->frame, c, cr);
 																									}
 
-																									/* --- clock pill, system stats pill, volume OSD pill, switcher, and help --- */
+																									/* --- smooth animations & snap tiles --- */
+
+																									static double ease_out_cubic(double t) {
+																										if (t <= 0.0) return 0.0;
+																										if (t >= 1.0) return 1.0;
+																										double inv = 1.0 - t;
+																										return 1.0 - inv * inv * inv;
+																									}
+
+																									static bool any_anim_running(struct server *s) {
+																										struct toplevel *t;
+																										wl_list_for_each(t, &s->toplevels, link) {
+																											if (t->anim_active && !t->minimized) return true;
+																										}
+																										return false;
+																									}
+
+																									static void schedule_anim_timer(struct server *s) {
+																										if (s->anim_timer && any_anim_running(s)) {
+																											wl_event_source_timer_update(s->anim_timer, ANIM_TICK_MS);
+																										}
+																									}
+
+																									static void animate_toplevel(struct toplevel *t, int tx, int ty, int tw, int th) {
+																										if (tw < 160) tw = 160;
+																										if (th < 80) th = 80;
+																										t->anim_sx = t->x;
+																										t->anim_sy = t->y;
+																										t->anim_sw = t->cw > 0 ? t->cw : tw;
+																										t->anim_sh = t->ch > 0 ? t->ch : th;
+																										t->anim_tx = tx;
+																										t->anim_ty = ty;
+																										t->anim_tw = tw;
+																										t->anim_th = th;
+																										t->anim_elapsed = 0;
+																										t->anim_active = true;
+																										wlr_xdg_toplevel_set_size(t->xdg, tw, th);
+																										decorate(t);
+																										schedule_anim_timer(t->server);
+																									}
+
+																									static int on_anim_tick(void *data) {
+																										struct server *s = data;
+																										bool still = false;
+																										struct toplevel *t;
+																										wl_list_for_each(t, &s->toplevels, link) {
+																											if (!t->anim_active) continue;
+																											t->anim_elapsed += ANIM_TICK_MS;
+																											double raw = (double)t->anim_elapsed / (double)ANIM_DURATION_MS;
+																											double p = ease_out_cubic(raw);
+
+																											int nx = t->anim_sx + (int)((t->anim_tx - t->anim_sx) * p);
+																											int ny = t->anim_sy + (int)((t->anim_ty - t->anim_sy) * p);
+																											int nw = t->anim_sw + (int)((t->anim_tw - t->anim_sw) * p);
+																											int nh = t->anim_sh + (int)((t->anim_th - t->anim_sh) * p);
+
+																											if (raw >= 1.0) {
+																												nx = t->anim_tx;
+																												ny = t->anim_ty;
+																												nw = t->anim_tw;
+																												nh = t->anim_th;
+																												t->anim_active = false;
+																											} else {
+																												still = true;
+																											}
+
+																											t->x = nx;
+																											t->y = ny;
+																											if (nw != t->cw || nh != t->ch) {
+																												wlr_xdg_toplevel_set_size(t->xdg, nw, nh);
+																											}
+																											wlr_scene_node_set_position(&t->tree->node, t->x, t->y);
+																											decorate(t);
+																										}
+																										if (still && s->anim_timer) {
+																											wl_event_source_timer_update(s->anim_timer, ANIM_TICK_MS);
+																										}
+																										return 0;
+																									}
+
+																									static void snap_preview_hide(struct server *s) {
+																										s->snap_zone = SNAP_NONE;
+																										wlr_scene_node_set_enabled(&s->snap_preview->node, false);
+																									}
+
+																									static void snap_preview_show(struct server *s, enum snap_zone zone, struct wlr_box box) {
+																										if (box.width < 120 || box.height < 80) return;
+																										s->snap_zone = zone;
+																										s->snap_box = box;
+
+																										int pad = 6;
+																										int px = box.x + pad;
+																										int py = box.y + pad;
+																										int pw = box.width - 2 * pad;
+																										int ph = box.height - 2 * pad;
+																										if (pw < 40) pw = box.width;
+																										if (ph < 40) ph = box.height;
+
+																										wlr_scene_node_set_position(&s->snap_preview->node, px, py);
+																										struct canvas *c;
+																										cairo_t *cr = canvas_new(&c, pw, ph, NULL, 0, cfg_font_size);
+
+																										float fill[4] = { col_accent[0], col_accent[1], col_accent[2], 0.28f * cfg_panel_alpha };
+																										float stroke[4] = { col_text[0], col_text[1], col_text[2], 0.65f * cfg_panel_alpha };
+																										rounded_outline(cr, 0, 0, pw, ph, cfg_panel_radius, fill, stroke);
+
+																										canvas_show(s->snap_preview, c, cr);
+																										wlr_scene_node_raise_to_top(&s->snap_preview->node);
+																										wlr_scene_node_set_enabled(&s->snap_preview->node, true);
+																									}
+
+																									static enum snap_zone detect_snap_zone(struct server *s, struct wlr_box *out_box) {
+																										if (s->screen.width <= 0 || s->screen.height <= 0) return SNAP_NONE;
+																										double mx = s->cursor->x;
+																										double my = s->cursor->y;
+
+																										int sx = s->screen.x;
+																										int sy = s->screen.y + cfg_top_h;
+																										int sw = s->screen.width;
+																										int sh = s->screen.height - cfg_top_h;
+																										if (sh < 120) sh = s->screen.height;
+
+																										int half_w = sw / 2;
+																										int half_h = sh / 2;
+																										int rem_w = sw - half_w;
+																										int rem_h = sh - half_h;
+
+																										bool near_left = mx <= sx + SNAP_CORNER;
+																										bool near_right = mx >= sx + sw - SNAP_CORNER;
+																										bool near_top_edge = my <= s->screen.y + SNAP_EDGE;
+																										bool near_top_corner = my <= sy + SNAP_CORNER;
+																										bool near_bottom_corner = my >= sy + sh - SNAP_CORNER;
+
+																										if (near_top_edge && !near_left && !near_right) {
+																											*out_box = (struct wlr_box){ s->screen.x, s->screen.y, s->screen.width, s->screen.height };
+																											return SNAP_FULLSCREEN;
+																										}
+																										if (near_left && near_top_corner) {
+																											*out_box = (struct wlr_box){ sx, sy, half_w, half_h };
+																											return SNAP_TOP_LEFT;
+																										}
+																										if (near_right && near_top_corner) {
+																											*out_box = (struct wlr_box){ sx + half_w, sy, rem_w, half_h };
+																											return SNAP_TOP_RIGHT;
+																										}
+																										if (near_left && near_bottom_corner) {
+																											*out_box = (struct wlr_box){ sx, sy + half_h, half_w, rem_h };
+																											return SNAP_BOTTOM_LEFT;
+																										}
+																										if (near_right && near_bottom_corner) {
+																											*out_box = (struct wlr_box){ sx + half_w, sy + half_h, rem_w, rem_h };
+																											return SNAP_BOTTOM_RIGHT;
+																										}
+																										return SNAP_NONE;
+																									}
+
+																									static void apply_snap(struct toplevel *t, enum snap_zone zone, struct wlr_box box) {
+																										struct server *s = t->server;
+																										if (!t->maximized && !t->fullscreen && !t->snapped) {
+																											t->saved = (struct wlr_box){ t->x, t->y, t->cw, t->ch };
+																										}
+
+																										if (zone == SNAP_FULLSCREEN) {
+																											t->snapped = false;
+																											t->maximized = false;
+																											t->fullscreen = true;
+																											wlr_xdg_toplevel_set_maximized(t->xdg, false);
+																											wlr_xdg_toplevel_set_fullscreen(t->xdg, true);
+																											animate_toplevel(t, box.x, box.y, box.width, box.height);
+																										} else {
+																											int bw, th;
+																											t->snapped = true;
+																											t->maximized = false;
+																											t->fullscreen = false;
+																											wlr_xdg_toplevel_set_fullscreen(t->xdg, false);
+																											wlr_xdg_toplevel_set_maximized(t->xdg, false);
+																											insets(t, &bw, &th);
+																											int cw = box.width - 2 * bw;
+																											int ch = box.height - th - 2 * bw;
+																											animate_toplevel(t, box.x, box.y, cw, ch);
+																										}
+																										clock_draw(s);
+																									}
+
+																									/* --- clock pill, system stats pill, volume/screenshot OSD pill, switcher, and help --- */
 
 																									static void draw_pill(struct wlr_scene_buffer *node, int x, int y, int w, int h, const char *str) {
 																										wlr_scene_node_set_position(&node->node, x, y);
@@ -984,42 +1200,50 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																											col_panel_border[0], col_panel_border[1], col_panel_border[2],
 																											col_panel_border[3] * cfg_panel_alpha
 																										};
-																										float track_bg[4] = {
-																											col_search_bg[0], col_search_bg[1], col_search_bg[2],
-																											col_search_bg[3] * cfg_panel_alpha
-																										};
-																										float bar_fill[4] = {
-																											col_accent[0], col_accent[1], col_accent[2],
-																											col_accent[3] * cfg_panel_alpha
-																										};
-																										float txt_col[4] = {
-																											s->volume_muted ? col_text_dim[0] : col_text[0],
-																											s->volume_muted ? col_text_dim[1] : col_text[1],
-																											s->volume_muted ? col_text_dim[2] : col_text[2],
-																											(s->volume_muted ? col_text_dim[3] : col_text[3]) * cfg_panel_alpha
-																										};
-
 																										rounded_outline(cr, 0, 0, w, h, cfg_panel_radius, pbg, pbd);
 
-																										char label[32];
-																										if (s->volume_muted) {
-																											snprintf(label, sizeof(label), "MUTE");
+																										if (s->osd_custom) {
+																											cairo_text_extents_t ext;
+																											cairo_text_extents(cr, s->osd_label, &ext);
+																											int tx = (w - (int)ext.x_advance) / 2;
+																											if (tx < 12) tx = 12;
+																											text_col(cr, s->osd_label, tx, 0, w - 2 * tx, h, col_text);
 																										} else {
-																											snprintf(label, sizeof(label), "%d%%", s->volume_pct);
-																										}
-																										int label_w = 54;
-																										text_col(cr, label, 16, 0, label_w, h, txt_col);
+																											float track_bg[4] = {
+																												col_search_bg[0], col_search_bg[1], col_search_bg[2],
+																												col_search_bg[3] * cfg_panel_alpha
+																											};
+																											float bar_fill[4] = {
+																												col_accent[0], col_accent[1], col_accent[2],
+																												col_accent[3] * cfg_panel_alpha
+																											};
+																											float txt_col[4] = {
+																												s->volume_muted ? col_text_dim[0] : col_text[0],
+																												s->volume_muted ? col_text_dim[1] : col_text[1],
+																												s->volume_muted ? col_text_dim[2] : col_text[2],
+																												(s->volume_muted ? col_text_dim[3] : col_text[3]) * cfg_panel_alpha
+																											};
 
-																										int bar_x = 16 + label_w + 6;
-																										int bar_h = 8;
-																										int bar_y = (h - bar_h) / 2;
-																										int bar_w = w - bar_x - 16;
-																										if (bar_w > 12) {
-																											rounded(cr, bar_x, bar_y, bar_w, bar_h, bar_h / 2.0, track_bg);
-																											int clamped = s->volume_pct < 0 ? 0 : (s->volume_pct > 100 ? 100 : s->volume_pct);
-																											int fill_w = s->volume_muted ? 0 : (bar_w * clamped) / 100;
-																											if (fill_w > 0) {
-																												rounded(cr, bar_x, bar_y, fill_w, bar_h, bar_h / 2.0, bar_fill);
+																											char label[32];
+																											if (s->volume_muted) {
+																												snprintf(label, sizeof(label), "MUTE");
+																											} else {
+																												snprintf(label, sizeof(label), "%d%%", s->volume_pct);
+																											}
+																											int label_w = 54;
+																											text_col(cr, label, 16, 0, label_w, h, txt_col);
+
+																											int bar_x = 16 + label_w + 6;
+																											int bar_h = 8;
+																											int bar_y = (h - bar_h) / 2;
+																											int bar_w = w - bar_x - 16;
+																											if (bar_w > 12) {
+																												rounded(cr, bar_x, bar_y, bar_w, bar_h, bar_h / 2.0, track_bg);
+																												int clamped = s->volume_pct < 0 ? 0 : (s->volume_pct > 100 ? 100 : s->volume_pct);
+																												int fill_w = s->volume_muted ? 0 : (bar_w * clamped) / 100;
+																												if (fill_w > 0) {
+																													rounded(cr, bar_x, bar_y, fill_w, bar_h, bar_h / 2.0, bar_fill);
+																												}
 																											}
 																										}
 
@@ -1028,10 +1252,191 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																										wlr_scene_node_set_enabled(&s->vol_pill->node, true);
 																									}
 
+																									static void show_osd_message(struct server *s, const char *msg) {
+																										snprintf(s->osd_label, sizeof(s->osd_label), "%s", msg);
+																										s->osd_custom = true;
+																										vol_draw(s);
+																										if (s->vol_timer) {
+																											wl_event_source_timer_update(s->vol_timer, 1500);
+																										}
+																									}
+
 																									static int on_vol_hide(void *data) {
 																										struct server *s = data;
+																										s->osd_custom = false;
 																										wlr_scene_node_set_enabled(&s->vol_pill->node, false);
 																										return 0;
+																									}
+
+																									/* --- screenshots (PNG in ~/Pictures) --- */
+
+																									static void draw_wlr_buffer_to_cairo(cairo_t *cr, struct wlr_buffer *buf, int dx, int dy, int dw, int dh) {
+																										if (!buf || buf->width <= 0 || buf->height <= 0 || dw <= 0 || dh <= 0) return;
+																										void *data = NULL;
+																										uint32_t fmt = 0;
+																										size_t stride = 0;
+																										if (!wlr_buffer_begin_data_ptr_access(buf, WLR_BUFFER_DATA_PTR_ACCESS_READ, &data, &fmt, &stride)) {
+																											return;
+																										}
+																										cairo_format_t cfmt = CAIRO_FORMAT_INVALID;
+																										if (fmt == DRM_FORMAT_ARGB8888 || fmt == DRM_FORMAT_XRGB8888) {
+																											cfmt = (fmt == DRM_FORMAT_ARGB8888) ? CAIRO_FORMAT_ARGB32 : CAIRO_FORMAT_RGB24;
+																										}
+																										if (cfmt != CAIRO_FORMAT_INVALID && data) {
+																											cairo_surface_t *src = cairo_image_surface_create_for_data(
+																												(unsigned char *)data, cfmt, buf->width, buf->height, (int)stride);
+																											if (cairo_surface_status(src) == CAIRO_STATUS_SUCCESS) {
+																												cairo_save(cr);
+																												cairo_translate(cr, dx, dy);
+																												if (buf->width != dw || buf->height != dh) {
+																													cairo_scale(cr, (double)dw / buf->width, (double)dh / buf->height);
+																												}
+																												cairo_set_source_surface(cr, src, 0, 0);
+																												cairo_paint(cr);
+																												cairo_restore(cr);
+																												cairo_surface_destroy(src);
+																											}
+																										}
+																										wlr_buffer_end_data_ptr_access(buf);
+																									}
+
+																									static void draw_scene_buffer_overlay(cairo_t *cr, struct wlr_scene_buffer *sb, int ox, int oy) {
+																										if (!sb || !sb->node.enabled) return;
+																										int bx = sb->node.x - ox;
+																										int by = sb->node.y - oy;
+																										if (sb->buffer && sb->buffer->width > 0 && sb->buffer->height > 0) {
+																											draw_wlr_buffer_to_cairo(cr, sb->buffer, bx, by, sb->buffer->width, sb->buffer->height);
+																										}
+																									}
+
+																									static void take_screenshot(struct server *s) {
+																										const char *home = getenv("HOME");
+																										if (!home || !*home) return;
+																										if (s->screen.width <= 0 || s->screen.height <= 0) return;
+
+																										char pics_dir[1024];
+																										snprintf(pics_dir, sizeof(pics_dir), "%s/Pictures", home);
+																										mkdir(pics_dir, 0755);
+
+																										char stamp[64] = "shot";
+																										time_t tt = time(NULL);
+																										struct tm *tm_info = localtime(&tt);
+																										if (tm_info) {
+																											strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", tm_info);
+																										}
+
+																										char out_path[1200];
+																										snprintf(out_path, sizeof(out_path), "%s/arqwm-%s.png", pics_dir, stamp);
+
+																										int w = s->screen.width;
+																										int h = s->screen.height;
+																										int ox = s->screen.x;
+																										int oy = s->screen.y;
+
+																										cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+																										if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) return;
+																										cairo_t *cr = cairo_create(surf);
+
+																										/* 1. Desktop background & wallpaper */
+																										float dcol[4] = {
+																											col_desktop[0], col_desktop[1], col_desktop[2],
+																											col_desktop[3] * cfg_desktop_alpha
+																										};
+																										cairo_set_source_rgba(cr, dcol[0], dcol[1], dcol[2], dcol[3]);
+																										cairo_paint(cr);
+
+																										if (s->wallpaper_img && cfg_wallpaper_alpha > 0.001f) {
+																											int iw = cairo_image_surface_get_width(s->wallpaper_img);
+																											int ih = cairo_image_surface_get_height(s->wallpaper_img);
+																											if (iw > 0 && ih > 0) {
+																												double sx = (double)w / iw;
+																												double sy = (double)h / ih;
+																												double scale = sx > sy ? sx : sy;
+																												double dw = iw * scale;
+																												double dh = ih * scale;
+																												cairo_save(cr);
+																												cairo_translate(cr, (w - dw) / 2.0, (h - dh) / 2.0);
+																												cairo_scale(cr, scale, scale);
+																												cairo_set_source_surface(cr, s->wallpaper_img, 0, 0);
+																												cairo_paint_with_alpha(cr, cfg_wallpaper_alpha);
+																												cairo_restore(cr);
+																											}
+																										}
+
+																										/* 2. Windows from bottom (oldest) to top (focused) */
+																										struct toplevel *t;
+																										wl_list_for_each_reverse(t, &s->toplevels, link) {
+																											if (t->minimized || !t->tree->node.enabled) continue;
+																											int wx = t->x - ox;
+																											int wy = t->y - oy;
+																											int bw, th;
+																											insets(t, &bw, &th);
+																											const float *base_bg = t == s->focused ? col_focus : col_normal;
+																											float bg[4] = { base_bg[0], base_bg[1], base_bg[2], base_bg[3] * cfg_title_alpha };
+																											int fw = t->cw + 2 * bw;
+																											int fh = t->ch + th + 2 * bw;
+																											if (fw > 0 && fh > 0) {
+																												rounded(cr, wx, wy, fw, fh, bw ? cfg_radius : 0, bg);
+																												float body[4] = {
+																													col_search_bg[0], col_search_bg[1], col_search_bg[2], 0.85f
+																												};
+																												rounded(cr, wx + bw, wy + bw + th, t->cw, t->ch, 4, body);
+																												if (th > 0) {
+																													text_col(cr, t->xdg->title, wx + bw + 8, wy + bw,
+																															 t->cw - 3 * cfg_btn_w - 16, th, col_text);
+																												}
+																												if (t->xdg->base && t->xdg->base->surface && t->xdg->base->surface->buffer) {
+																													struct wlr_client_buffer *cbuf = wlr_client_buffer_get(&t->xdg->base->surface->buffer->base);
+																													if (cbuf && cbuf->source) {
+																														draw_wlr_buffer_to_cairo(cr, cbuf->source, wx + bw, wy + bw + th, t->cw, t->ch);
+																													}
+																												}
+																											}
+																										}
+
+																										/* 3. Top status pills (clock + CPU/RAM stats) */
+																										if (!s->focused || !s->focused->fullscreen) {
+																											int pill_y = (cfg_top_h - cfg_pill_h) / 2;
+																											int clock_x = w - cfg_pill_w - cfg_pill_margin;
+																											char now[64];
+																											if (!tm_info || !strftime(now, sizeof(now), cfg_clock_fmt, tm_info)) {
+																												snprintf(now, sizeof(now), "--:--");
+																											}
+																											float pbg[4] = { col_panel[0], col_panel[1], col_panel[2], col_panel[3] * cfg_pill_alpha };
+																											float pbd[4] = {
+																												col_panel_border[0], col_panel_border[1], col_panel_border[2],
+																												col_panel_border[3] * cfg_pill_alpha
+																											};
+																											rounded_outline(cr, clock_x, pill_y, cfg_pill_w, cfg_pill_h, cfg_pill_h / 2.0, pbg, pbd);
+																											text_col(cr, now, clock_x + 12, pill_y, cfg_pill_w - 24, cfg_pill_h, col_pill_text);
+
+																											if (cfg_show_stats) {
+																												int stats_x = clock_x - cfg_pill_gap - cfg_stats_w;
+																												int ram = get_ram_usage();
+																												char stats[64];
+																												snprintf(stats, sizeof(stats), "RAM %d%%", ram);
+																												rounded_outline(cr, stats_x, pill_y, cfg_stats_w, cfg_pill_h, cfg_pill_h / 2.0, pbg, pbd);
+																												text_col(cr, stats, stats_x + 12, pill_y, cfg_stats_w - 24, cfg_pill_h, col_pill_text);
+																											}
+																										}
+
+																										/* 4. Active overlays (snap preview, switcher, help, launcher) */
+																										draw_scene_buffer_overlay(cr, s->snap_preview, ox, oy);
+																										draw_scene_buffer_overlay(cr, s->switcher, ox, oy);
+																										draw_scene_buffer_overlay(cr, s->help, ox, oy);
+																										draw_scene_buffer_overlay(cr, s->launcher.node, ox, oy);
+
+																										cairo_status_t status = cairo_surface_write_to_png(surf, out_path);
+																										cairo_destroy(cr);
+																										cairo_surface_destroy(surf);
+
+																										if (status == CAIRO_STATUS_SUCCESS) {
+																											wlr_log(WLR_INFO, "ARQ saved screenshot to %s", out_path);
+																											show_osd_message(s, "SCREENSHOT");
+																										} else {
+																											wlr_log(WLR_ERROR, "ARQ failed to write screenshot to %s", out_path);
+																											show_osd_message(s, "SHOT ERROR");
+																										}
 																									}
 
 																									static bool read_wpctl_volume(int *out_pct, bool *out_muted) {
@@ -1093,9 +1498,10 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																									}
 
 																									static void adjust_volume(struct server *s, int delta_pct, bool toggle_mute) {
+																										s->osd_custom = false;
 																										if (toggle_mute) {
 																											if (run_sync("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle >/dev/null 2>&1") != 0 &&
-																												run_sync("pactl set-sink-mute @DEFAULT_SINK@ toggle >/dev/null 2>&1") != 0) {
+																												run_sync("pactl set-sink-mute @DEFAULT_AUDIO_SINK@ toggle >/dev/null 2>&1") != 0) {
 																												run_sync("amixer -q set Master toggle >/dev/null 2>&1");
 																												}
 																												s->volume_muted = !s->volume_muted;
@@ -1103,7 +1509,7 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																											char cmd[256];
 																											snprintf(cmd, sizeof(cmd), "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ %d%%+ >/dev/null 2>&1", delta_pct);
 																											if (run_sync(cmd) != 0) {
-																												snprintf(cmd, sizeof(cmd), "pactl set-sink-volume @DEFAULT_SINK@ +%d%% >/dev/null 2>&1", delta_pct);
+																												snprintf(cmd, sizeof(cmd), "pactl set-sink-volume @DEFAULT_AUDIO_SINK@ +%d%% >/dev/null 2>&1", delta_pct);
 																												if (run_sync(cmd) != 0) {
 																													snprintf(cmd, sizeof(cmd), "amixer -q set Master %d%%+ >/dev/null 2>&1", delta_pct);
 																													run_sync(cmd);
@@ -1117,7 +1523,7 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																											char cmd[256];
 																											snprintf(cmd, sizeof(cmd), "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ %d%%- >/dev/null 2>&1", step);
 																											if (run_sync(cmd) != 0) {
-																												snprintf(cmd, sizeof(cmd), "pactl set-sink-volume @DEFAULT_SINK@ -%d%% >/dev/null 2>&1", step);
+																												snprintf(cmd, sizeof(cmd), "pactl set-sink-volume @DEFAULT_AUDIO_SINK@ -%d%% >/dev/null 2>&1", step);
 																												if (run_sync(cmd) != 0) {
 																													snprintf(cmd, sizeof(cmd), "amixer -q set Master %d%%- >/dev/null 2>&1", step);
 																													run_sync(cmd);
@@ -1446,6 +1852,7 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 
 																									static void minimize(struct toplevel *t) {
 																										t->minimized = true;
+																										t->anim_active = false;
 																										wlr_scene_node_set_enabled(&t->tree->node, false);
 																										/* push to bottom of stack so Alt+Tab reaches it last */
 																										wl_list_remove(&t->link);
@@ -1455,27 +1862,24 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 
 																									static void set_state(struct toplevel *t, bool maximized, bool fullscreen) {
 																										struct server *s = t->server;
-																										if (!t->maximized && !t->fullscreen) {
+																										if (!t->maximized && !t->fullscreen && !t->snapped) {
 																											t->saved = (struct wlr_box){ t->x, t->y, t->cw, t->ch };
 																										}
 																										t->maximized = maximized;
 																										t->fullscreen = fullscreen;
+																										if (maximized || fullscreen) t->snapped = false;
 																										wlr_xdg_toplevel_set_maximized(t->xdg, maximized);
 																										wlr_xdg_toplevel_set_fullscreen(t->xdg, fullscreen);
 
-																										int bw, th, w = t->saved.width, h = t->saved.height;
+																										int bw, th, tx = t->saved.x, ty = t->saved.y, tw = t->saved.width, th_sz = t->saved.height;
 																										insets(t, &bw, &th);
 																										if (fullscreen || maximized) {
-																											t->x = s->screen.x;
-																											t->y = s->screen.y + (fullscreen ? 0 : cfg_top_h);
-																											w = s->screen.width;
-																											h = s->screen.height - (fullscreen ? 0 : cfg_top_h + th);
-																										} else {
-																											t->x = t->saved.x;
-																											t->y = t->saved.y;
+																											tx = s->screen.x;
+																											ty = s->screen.y + (fullscreen ? 0 : cfg_top_h);
+																											tw = s->screen.width;
+																											th_sz = s->screen.height - (fullscreen ? 0 : cfg_top_h + th);
 																										}
-																										wlr_xdg_toplevel_set_size(t->xdg, w, h);
-																										decorate(t);
+																										animate_toplevel(t, tx, ty, tw, th_sz);
 																										clock_draw(s);
 																									}
 
@@ -1483,6 +1887,7 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																										struct server *s = t->server;
 																										if (t->fullscreen) return;
 																										if (t->maximized && grab == GRAB_RESIZE) return;
+																										t->anim_active = false;
 																										s->grab = grab;
 																										s->grabbed = t;
 																										s->edges = edges;
@@ -1491,28 +1896,51 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																										s->grab_box = (struct wlr_box){ t->x, t->y, t->cw, t->ch };
 																									}
 
+																									static void end_grab(struct server *s) {
+																										if (s->grab == GRAB_MOVE && s->grabbed && s->snap_zone != SNAP_NONE) {
+																											apply_snap(s->grabbed, s->snap_zone, s->snap_box);
+																										}
+																										snap_preview_hide(s);
+																										s->grab = GRAB_NONE;
+																										s->grabbed = NULL;
+																									}
+
 																									static void process_grab(struct server *s) {
 																										struct toplevel *t = s->grabbed;
 																										int dx = s->cursor->x - s->grab_x, dy = s->cursor->y - s->grab_y;
 																										struct wlr_box b = s->grab_box;
 
 																										if (s->grab == GRAB_MOVE) {
-																											if (t->maximized) {
-																												/* unmaximize only after pointer threshold so double-click works */
+																											if (t->maximized || t->snapped) {
+																												/* un-snap / unmaximize only after pointer threshold so double-click works */
 																												if (abs(dx) + abs(dy) < 6) return;
-																												t->saved.x = s->cursor->x - t->saved.width / 2;
-																												t->saved.y = s->screen.y + cfg_top_h;
-																												set_state(t, false, false);
+																												int restore_w = t->saved.width > 0 ? t->saved.width : 640;
+																												int restore_h = t->saved.height > 0 ? t->saved.height : 400;
+																												t->maximized = false;
+																												t->snapped = false;
+																												wlr_xdg_toplevel_set_maximized(t->xdg, false);
+																												t->x = s->cursor->x - restore_w / 2;
+																												t->y = s->screen.y + cfg_top_h;
+																												wlr_xdg_toplevel_set_size(t->xdg, restore_w, restore_h);
+																												wlr_scene_node_set_position(&t->tree->node, t->x, t->y);
+																												decorate(t);
 																												s->grab_x = s->cursor->x;
 																												s->grab_y = s->cursor->y;
-																												s->grab_box.x = t->x;
-																												s->grab_box.y = t->y;
+																												s->grab_box = (struct wlr_box){ t->x, t->y, restore_w, restore_h };
 																												return;
 																											}
 																											t->x = b.x + dx;
 																											int top = s->screen.y + cfg_top_h;
 																											t->y = b.y + dy < top ? top : b.y + dy;
 																											wlr_scene_node_set_position(&t->tree->node, t->x, t->y);
+
+																											struct wlr_box zbox;
+																											enum snap_zone z = detect_snap_zone(s, &zbox);
+																											if (z != SNAP_NONE) {
+																												snap_preview_show(s, z, zbox);
+																											} else {
+																												snap_preview_hide(s);
+																											}
 																											return;
 																										}
 																										int w = b.width, h = b.height;
@@ -1545,6 +1973,7 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																											if (t->maximized || t->fullscreen) set_state(t, t->maximized, t->fullscreen);
 																											else decorate(t);
 																										}
+																										if (s->snap_zone != SNAP_NONE) snap_preview_show(s, s->snap_zone, s->snap_box);
 																										if (launcher_open(s)) launcher_draw(s);
 																										if (switcher_open(s)) switcher_draw(s);
 																										if (help_open(s)) help_draw(s);
@@ -1634,6 +2063,13 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																									static bool keybinding(struct server *s, xkb_keysym_t sym, bool shift, bool super) {
 																										struct toplevel *f = s->focused;
 																										switch (sym) {
+																											case XKB_KEY_Print:
+																												take_screenshot(s);
+																												return true;
+																											case XKB_KEY_s:
+																												if (!super) return false;
+																												take_screenshot(s);
+																											return true;
 																											case XKB_KEY_t:
 																												if (!super) return false;
 																												spawn_terminal();
@@ -1678,7 +2114,7 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																													return true;
 																												case XKB_KEY_Down:
 																													if (!f) return false;
-																													if (f->maximized || f->fullscreen) set_state(f, false, false);
+																													if (f->maximized || f->fullscreen || f->snapped) set_state(f, false, false);
 																													else minimize(f);
 																													return true;
 																												case XKB_KEY_r:
@@ -1715,6 +2151,12 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																											s->super_tap = is_super;
 																											for (int i = 0; i < n && !handled; i++) {
 																												handled = audio_key(s, syms[i]);
+																											}
+																											for (int i = 0; i < n && !handled; i++) {
+																												if (syms[i] == XKB_KEY_Print) {
+																													take_screenshot(s);
+																													handled = true;
+																												}
 																											}
 																											for (int i = 0; i < n; i++) {	/* Ctrl+Alt+Fn: VT switching */
 																												if (s->session && syms[i] >= XKB_KEY_XF86Switch_VT_1 &&
@@ -1965,8 +2407,7 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																																													  return;
 																																												  }
 																																											  } else {
-																																												  s->grab = GRAB_NONE;
-																																												  s->grabbed = NULL;
+																																												  end_grab(s);
 																																												  if (s->swallow == ev->button) {
 																																													  s->swallow = 0;
 																																													  return;
@@ -2089,17 +2530,24 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 
 																																											  int maxw = s->screen.width - 2 * bw;
 																																											  int maxh = s->screen.height - cfg_top_h - th - 2 * bw;
-																																											  t->cw = geo->width < maxw ? geo->width : maxw;
-																																											  t->ch = geo->height < maxh ? geo->height : maxh;
-																																											  if (t->cw != geo->width || t->ch != geo->height) {
-																																												  wlr_xdg_toplevel_set_size(t->xdg, t->cw, t->ch);
-																																											  }
+																																											  int target_w = geo->width < maxw ? geo->width : maxw;
+																																											  int target_h = geo->height < maxh ? geo->height : maxh;
+																																											  if (target_w < 160 && maxw >= 160) target_w = 160;
+																																											  if (target_h < 80 && maxh >= 80) target_h = 80;
+
 																																											  int off = cfg_cascade * (s->cascade++ % 8);
-																																											  t->x = s->screen.x + (maxw - t->cw) / 4 + off;
-																																											  t->y = s->screen.y + cfg_top_h + (maxh - t->ch) / 4 + off;
+																																											  int target_x = s->screen.x + (maxw - target_w) / 4 + off;
+																																											  int target_y = s->screen.y + cfg_top_h + (maxh - target_h) / 4 + off;
+
+																																											  t->cw = target_w;
+																																											  t->ch = target_h;
+																																											  t->x = target_x + 24;
+																																											  t->y = target_y + 24;
+																																											  wlr_xdg_toplevel_set_size(t->xdg, target_w, target_h);
 
 																																											  wl_list_insert(&s->toplevels, &t->link);
 																																											  focus(s, t);
+																																											  animate_toplevel(t, target_x, target_y, target_w, target_h);
 																																											  if (t->xdg->requested.maximized || t->xdg->requested.fullscreen) {
 																																												  set_state(t, t->xdg->requested.maximized, t->xdg->requested.fullscreen);
 																																											  }
@@ -2108,7 +2556,9 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																																										  static void on_unmap(struct wl_listener *l, void *data) {
 																																											  struct toplevel *t = wl_container_of(l, t, unmap);
 																																											  struct server *s = t->server;
+																																											  t->anim_active = false;
 																																											  if (s->grabbed == t) {
+																																												  snap_preview_hide(s);
 																																												  s->grab = GRAB_NONE;
 																																												  s->grabbed = NULL;
 																																											  }
@@ -2120,7 +2570,7 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																																											  wl_list_remove(&t->link);
 																																											  wlr_scene_node_set_enabled(&s->switcher->node, false);
 																																											  wlr_scene_node_set_enabled(&t->tree->node, false);
-																																											  t->maximized = t->fullscreen = t->minimized = false;
+																																											  t->maximized = t->fullscreen = t->minimized = t->snapped = false;
 																																											  if (s->focused == t) {
 																																												  s->focused = NULL;
 																																												  focus_next(s);
@@ -2338,6 +2788,8 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																																											  wallpaper_load(&s);
 
 																																											  s.windows = wlr_scene_tree_create(&s.scene->tree);
+																																											  s.snap_preview = wlr_scene_buffer_create(&s.scene->tree, NULL);
+																																											  wlr_scene_node_set_enabled(&s.snap_preview->node, false);
 																																											  s.pill = wlr_scene_buffer_create(&s.scene->tree, NULL);
 																																											  s.stats_pill = wlr_scene_buffer_create(&s.scene->tree, NULL);
 																																											  s.switcher = wlr_scene_buffer_create(&s.scene->tree, NULL);
@@ -2352,6 +2804,7 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 																																											  get_cpu_usage(&s);
 																																											  s.clock = wl_event_loop_add_timer(wl_display_get_event_loop(s.display), on_clock, &s);
 																																											  wl_event_source_timer_update(s.clock, 2000);
+																																											  s.anim_timer = wl_event_loop_add_timer(wl_display_get_event_loop(s.display), on_anim_tick, &s);
 																																											  s.vol_timer = wl_event_loop_add_timer(wl_display_get_event_loop(s.display), on_vol_hide, &s);
 																																											  setup_config_watch(&s);
 
@@ -2392,6 +2845,7 @@ static bool canvas_begin(struct wlr_buffer *buf, uint32_t flags, void **data,
 
 																																											  wl_display_destroy_clients(s.display);
 																																											  wl_event_source_remove(s.clock);
+																																											  if (s.anim_timer) wl_event_source_remove(s.anim_timer);
 																																											  if (s.vol_timer) wl_event_source_remove(s.vol_timer);
 																																											  if (s.inotify_src) wl_event_source_remove(s.inotify_src);
 																																											  if (s.inotify_fd >= 0) close(s.inotify_fd);
